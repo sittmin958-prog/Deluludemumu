@@ -1,0 +1,18 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --soft-cyan: #00c4cc;
+  --pastel-pink: #fce7f3;
+  --light-blue: #e0f2fe;
+}
+
+body {
+  background: linear-gradient(135deg, #f0f9ff 0%, #fdf2f8 50%, #ecfeff 100%);
+  color: #334155;
+  min-height: 100vh;
+}
+
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-thumb { background: #a5f3fc; border-radius: 9999px; }
