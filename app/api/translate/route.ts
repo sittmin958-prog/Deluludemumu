@@ -1,132 +1,139 @@
 import { NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
 
-const supabaseAdmin = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-);
-
-function chunkTextSmartly(text: string, maxChars = 12000): string[] {
-  const paragraphs = text.split(/\n+/);
-  const chunks: string[] = [];
-  let currentChunk = '';
-
-  for (const para of paragraphs) {
-    if ((currentChunk + '\n\n' + para).length > maxChars && currentChunk.length > 0) {
-      chunks.push(currentChunk.trim());
-      currentChunk = para;
-    } else {
-      currentChunk += (currentChunk ? '\n\n' : '') + para;
-    }
-  }
-  if (currentChunk.trim()) chunks.push(currentChunk.trim());
-  return chunks;
-}
-
-async function callGeminiWithFallback(apiKey: string, prompt: string) {
-  const models = ['gemini-3.6-flash', 'gemini-3.5-flash-lite'];
-  for (const model of models) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.35 },
-          }),
-        }
-      );
-      if (res.ok) {
-        const data = await res.json();
-        return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      }
-      if (res.status === 429 || res.status === 503) {
-        await new Promise((r) => setTimeout(r, 3000));
-        continue;
-      }
-      break;
-    }
-  }
-  throw new Error('Gemini API ခေါ်ဆိုမှု မအောင်မြင်ပါ။ API Key သို့မဟုတ် Quota ကို စစ်ဆေးပါ။');
-}
+export const maxDuration = 60;
 
 export async function POST(req: Request) {
   try {
-    const authHeader = req.headers.get('Authorization');
-    if (!authHeader) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const body = await req.json();
+    const text = body.text || body.sourceText || body.content || '';
+    const apiKey = (body.apiKey || body.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+    const termLocks = body.termLocks || [];
+    const translationMemory = body.translationMemory || [];
+    const contextSummary = body.contextSummary || '';
 
-    const token = authHeader.replace('Bearer ', '');
-    const { data: { user } } = await supabaseAdmin.auth.getUser(token);
-    if (!user) return NextResponse.json({ error: 'Invalid session' }, { status: 401 });
-
-    const { data: profile } = await supabaseAdmin
-      .from('profiles')
-      .select('gemini_api_key, status')
-      .eq('id', user.id)
-      .single();
-
-    if (profile?.status !== 'active') return NextResponse.json({ error: 'Account ပိတ်ထားပါသည်' }, { status: 403 });
-    if (!profile?.gemini_api_key) return NextResponse.json({ error: 'ကိုယ်ပိုင် Gemini API Key အရင်ထည့်ပါ' }, { status: 400 });
-
-    const { novelId, chapterId, sourceText } = await req.json();
-
-    const [{ data: novel }, { data: locks }, { data: tm }] = await Promise.all([
-      supabaseAdmin.from('novels').select('context_memory').eq('id', novelId).single(),
-      supabaseAdmin.from('term_locks').select('source_term, target_term').eq('novel_id', novelId),
-      supabaseAdmin.from('translation_memory').select('source_sentence, translated_sentence').eq('novel_id', novelId).limit(30),
-    ]);
-
-    const lockRules = (locks || []).map((l) => `- "${l.source_term}" -> "${l.target_term}"`).join('\n');
-    const tmRules = (tm || []).map((t) => `- EN: "${t.source_sentence}" => MY: "${t.translated_sentence}"`).join('\n');
-
-    const chunks = chunkTextSmartly(sourceText, 12000);
-    let fullTranslation = '';
-    const runningContext = novel?.context_memory || '';
-
-    for (let i = 0; i < chunks.length; i++) {
-      const prompt = `You are an expert English-to-Burmese literary novel translator.
-Translate the following English story segment into natural, emotionally resonant Burmese prose.
-
-STRICT RULES:
-1. LOCKED TERMS (Must use exact target terms provided):
-${lockRules || 'None'}
-
-2. TRANSLATION MEMORY (Maintain consistent phrasing):
-${tmRules || 'None'}
-
-3. STORY CONTEXT & PRONOUN CONSISTENCY:
-${runningContext || 'Beginning of story.'}
-
-4. Output ONLY the Burmese translation. Do NOT include explanations or untranslated English words unless specified in Locked Terms.
-
-ENGLISH TEXT (Part ${i + 1} of ${chunks.length}):
-${chunks[i]}`;
-
-      const translatedChunk = await callGeminiWithFallback(profile.gemini_api_key, prompt);
-      fullTranslation += (fullTranslation ? '\n\n' : '') + translatedChunk.trim();
-
-      if (i < chunks.length - 1) await new Promise((r) => setTimeout(r, 2000));
+    if (!text.trim()) {
+      return NextResponse.json({ error: 'ဘာသာပြန်ရန် စာသား ထည့်သွင်းပေးပါ။' }, { status: 400 });
     }
 
-    const summaryPrompt = `Summarize key character relationships, Burmese pronouns used, and major plot events in 3-4 concise bullet points for future chapter consistency:
-Existing Context: ${runningContext}
-New Excerpt: ${fullTranslation.slice(0, 4000)}`;
+    if (!apiKey) {
+      return NextResponse.json({ error: 'Gemini API Key မတွေ့ပါ။ Settings ထဲတွင် API Key အရင်ထည့်ပြီး Save လုပ်ပါ။' }, { status: 400 });
+    }
 
-    const updatedContext = await callGeminiWithFallback(profile.gemini_api_key, summaryPrompt);
-    await supabaseAdmin.from('novels').update({ context_memory: updatedContext }).eq('id', novelId);
+    const glossaryText = Array.isArray(termLocks) && termLocks.length > 0
+      ? `\n[MANDATORY LOCKED TERMS - Use these exact Burmese translations]:\n` +
+        termLocks.map((t: any) => `- "${t.source_term}" -> "${t.target_term}"`).join('\n')
+      : '';
 
-    if (chapterId) {
-      await supabaseAdmin.from('chapter_versions').insert({
-        chapter_id: chapterId,
-        version_label: `AI Translated (${new Date().toLocaleTimeString()})`,
-        translated_text: fullTranslation,
+    const tmText = Array.isArray(translationMemory) && translationMemory.length > 0
+      ? `\n[TRANSLATION MEMORY]:\n` +
+        translationMemory.slice(0, 15).map((m: any) => `- "${m.source_text}" -> "${m.target_text}"`).join('\n')
+      : '';
+
+    const contextText = contextSummary
+      ? `\n[STORY CONTEXT]:\n${contextSummary}`
+      : '';
+
+    const systemPrompt = `You are an expert literary translator translating English novels into natural, expressive, novel-grade Burmese (မြန်မာဘာသာ).
+Rules:
+1. Preserve paragraph breaks, dialogue formatting, emotional tone, and narrative flow.
+2. Strictly follow all LOCKED TERMS provided below.
+3. Output ONLY the translated Burmese text. Do not include explanations, notes, or original English text.${glossaryText}${tmText}${contextText}`;
+
+    // Step 1: Query Google API to see which models this API key actually has access to
+    let candidateModels: string[] = [];
+    try {
+      const listRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+      );
+      if (listRes.ok) {
+        const listData = await listRes.json();
+        const available = (listData.models || [])
+          .filter((m: any) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+          .map((m: any) => m.name.replace('models/', ''));
+
+        // Prioritize flash / lite / pro text models
+        const preferredOrder = [
+          'gemini-2.0-flash',
+          'gemini-2.0-flash-lite',
+          'gemini-2.5-flash-lite',
+          'gemini-2.5-flash',
+          'gemini-1.5-flash',
+          'gemini-1.5-flash-latest',
+          'gemini-1.5-flash-8b',
+          'gemini-1.5-pro',
+          'gemini-pro',
+        ];
+        for (const pref of preferredOrder) {
+          if (available.includes(pref)) candidateModels.push(pref);
+        }
+        // Add any remaining gemini models returned by the key
+        for (const m of available) {
+          if (m.includes('gemini') && !m.includes('image') && !m.includes('tts') && !m.includes('embedding') && !candidateModels.includes(m)) {
+            candidateModels.push(m);
+          }
+        }
+      }
+    } catch {
+      // Fallback if ListModels fails
+    }
+
+    if (candidateModels.length === 0) {
+      candidateModels = [
+        'gemini-2.0-flash',
+        'gemini-2.0-flash-lite',
+        'gemini-1.5-flash',
+        'gemini-1.5-flash-latest',
+        'gemini-2.5-flash-lite',
+      ];
+    }
+
+    let translatedText = '';
+    let lastError = '';
+
+    for (const model of candidateModels) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: `${systemPrompt}\n\nTranslate the following text into Burmese:\n\n${text}` }]
+            }
+          ],
+          generationConfig: {
+            temperature: 0.35,
+          }
+        })
       });
+
+      const data = await response.json();
+
+      if (response.ok && data?.candidates?.[0]?.content?.parts?.[0]?.text) {
+        translatedText = data.candidates[0].content.parts[0].text.trim();
+        break;
+      } else {
+        lastError = `[${model}] ${data?.error?.message || `HTTP ${response.status}`}`;
+      }
     }
 
-    return NextResponse.json({ success: true, translatedText: fullTranslation, chunksProcessed: chunks.length });
+    if (!translatedText) {
+      return NextResponse.json(
+        { error: `Gemini API Error: ${lastError}` },
+        { status: 500 }
+      );
+    }
+
+    return NextResponse.json({
+      translatedText,
+      translation: translatedText,
+      result: translatedText,
+    });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Translation failed' }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || 'Server translation error occurred.' },
+      { status: 500 }
+    );
   }
 }
